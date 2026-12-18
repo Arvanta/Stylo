@@ -7,7 +7,7 @@
  *  - Writes are serialized across all extension pages with a Web Lock.
  */
 const Store = (() => {
-  const DEFAULTS = { enabled: true, styles: [], globalCss: '', theme: 'auto' };
+  const DEFAULTS = { enabled: true, styles: [], globalCss: '', globalEnabled: true, theme: 'auto' };
   const clone = v => JSON.parse(JSON.stringify(v));
   const lock = fn =>
     typeof navigator !== 'undefined' && navigator.locks

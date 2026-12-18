@@ -1,8 +1,8 @@
 {
   "manifest_version": 2,
   "name": "Stylo — Custom CSS",
-  "version": "1.0.10",
-  "description": "Targeted custom CSS with live preview, domain matching, variables, and backup tools.",
+  "version": "1.1.20",
+  "description": "Targeted custom CSS with a live-preview code editor, domain/URL/regex matching, variables, and backups.",
   "permissions": [
     "storage",
     "tabs",
@@ -21,6 +21,8 @@
   "background": {
     "scripts": [
       "store.js",
+      "matching.js",
+      "compose.js",
       "background.js"
     ]
   },
@@ -31,6 +33,7 @@
       ],
       "js": [
         "matching.js",
+        "compose.js",
         "content.js"
       ],
       "run_at": "document_start"

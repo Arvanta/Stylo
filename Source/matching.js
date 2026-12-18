@@ -37,7 +37,22 @@ const StyloMatch = (() => {
 
     const result = raw.toLowerCase().replace(/\.$/, '');
     if (!result) throw new Error('Enter a valid hostname.');
+    assertHostname(result);
     return result;
+  }
+
+  // The URL parser is lenient (it accepts "*.example.com", "a..b", ".example.com"),
+  // but such a value can never equal a real page's hostname.
+  function assertHostname(host) {
+    if (host.includes('*')) {
+      throw new Error('Wildcards are not needed: a domain already matches its subdomains. Enter just example.com.');
+    }
+    if (/^\[[0-9a-f:.]+\]$/.test(host)) return; // IPv6 literal
+    if (host.length > 253) throw new Error('This hostname is too long.');
+    const labels = host.split('.');
+    const ok = labels.every(label =>
+      label.length > 0 && label.length <= 63 && /^[a-z0-9_](?:[a-z0-9_-]*[a-z0-9_])?$/.test(label));
+    if (!ok) throw new Error('Enter a valid hostname, such as example.com.');
   }
 
   function isRiskyRegex(pattern) {
@@ -164,8 +179,30 @@ const StyloMatch = (() => {
       lastAtom = ch === '^' || ch === '$' ? null : { type: 'atom' };
     }
 
-    // Multiple wildcard runs are another common source of excessive search.
-    return /(?:\.\*|\.\+).*(?:\.\*|\.\+)/.test(pattern);
+    // Several wildcard runs in the middle of a pattern multiply the work done on
+    // a failed match. A wildcard at the very end never backtracks, so it is free.
+    return wildcardRuns(pattern) > 1;
+  }
+
+  // Counts unescaped ".*" / ".+" outside character classes, ignoring one at the
+  // end of the pattern (optionally lazy, optionally followed by "$").
+  function wildcardRuns(pattern) {
+    let count = 0;
+    let inClass = false;
+    for (let i = 0; i < pattern.length; i++) {
+      const ch = pattern[i];
+      if (ch === '\\') { i++; continue; }
+      if (inClass) { if (ch === ']') inClass = false; continue; }
+      if (ch === '[') { inClass = true; continue; }
+      if (ch === '.' && (pattern[i + 1] === '*' || pattern[i + 1] === '+')) {
+        let end = i + 2;
+        if (pattern[end] === '?') end++;
+        const trailing = end === pattern.length || (pattern[end] === '$' && end + 1 === pattern.length);
+        if (!trailing) count++;
+        i = end - 1;
+      }
+    }
+    return count;
   }
 
   function validateTarget(matchType, value) {
@@ -188,7 +225,7 @@ const StyloMatch = (() => {
     }
 
     if (target.length > MAX_REGEX_LENGTH) throw new Error(`Regex is too long (maximum ${MAX_REGEX_LENGTH} characters).`);
-    if (isRiskyRegex(target)) throw new Error('This Regex contains a common high-cost pattern. Simplify it before saving.');
+    if (isRiskyRegex(target)) throw new Error('This Regex could be very slow: avoid nested repeats like (a+)+, backreferences, and more than one \'.*\' or \'.+\' in the middle of the pattern (one at the end is fine).');
     try { new RegExp(target); } catch { throw new Error('This regular expression is not valid.'); }
     return target;
   }

@@ -8,13 +8,14 @@
 <body>
   <aside>
     <nav aria-label="Manager navigation">
-      <button id="nav-global" class="nav-link" type="button" aria-current="page">◌ <span>Global CSS</span></button>
-      <div class="domain-title">DOMAINS <button id="new" class="plus" type="button" title="New style" aria-label="New style">+</button></div>
+      <div class="brand"><img src="icon.png" alt=""><span>Stylo</span></div>
+      <button id="nav-global" class="nav-link" type="button" aria-current="page"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg><span>Global CSS</span><span class="style-flag" id="global-flag" hidden><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 2 20h20L12 3z"/><path d="M12 10v5M12 18h.01"/></svg></span></button>
+      <div class="domain-title"><span>Styles</span> <button id="new" class="plus" type="button" title="New style" aria-label="New style">+</button></div>
       <div class="side-search">
-        <input id="search" type="search" placeholder="Search domains..." aria-label="Search domains">
+        <input id="search" type="search" placeholder="Search by name or site" aria-label="Search styles">
         <button id="clear-search" type="button" title="Clear search" aria-label="Clear search">×</button>
       </div>
-      <div id="domain-list" role="list" aria-label="Saved domains"></div>
+      <div id="domain-list" role="list" aria-label="Saved styles"></div>
     </nav>
     <div class="aside-bottom">
       <div class="utility-row">
@@ -38,7 +39,7 @@
       </div>
       <dialog id="about-dialog">
         <h2>Stylo</h2>
-        <p>Version 1.0.10</p>
+        <p>Version 1.1.20</p>
         <p>Custom CSS for Firefox</p>
         <a href="https://github.com/Arvanta/Stylo" target="_blank" rel="noopener noreferrer">github.com/Arvanta/Stylo</a>
         <div><button id="close-about" class="primary" type="button">Close</button></div>
@@ -47,14 +48,24 @@
   </aside>
 
   <main>
-    <header><h1>Manage your styles</h1></header>
     <section id="cards" class="hidden" aria-label="Website styles"></section>
     <section id="global-panel" class="panel hidden">
-      <h2>Global CSS</h2>
-      <p>These rules are applied to every website.</p>
-      <textarea id="global-css" aria-label="Global CSS rules" placeholder="body { ... }"></textarea>
-      <button id="save-global" class="primary" type="button">Save global CSS</button>
-      <div id="global-error" class="error" aria-live="polite"></div>
+      <div class="card-top">
+        <div class="card-title">
+          <div class="title-row"><h2>Global CSS</h2><span class="dirty-badge">Unsaved changes</span></div>
+          <p class="meta-text">Applied to every website, before site styles.</p>
+        </div>
+        <div class="actions">
+          <label class="toggle"><input id="global-toggle" type="checkbox" aria-label="Enable Global CSS" checked><span aria-hidden="true"></span></label>
+        </div>
+      </div>
+      <div class="css-editor" id="global-editor"></div>
+      <div class="problems" id="global-problems" hidden></div>
+      <div class="panel-foot">
+        <button id="save-global" class="primary" type="button">Save changes</button>
+        <div id="global-error" class="error" aria-live="polite"></div>
+        <span id="global-saved" class="saved-note" aria-live="polite"></span>
+      </div>
     </section>
   </main>
 
@@ -86,7 +97,7 @@
   </dialog>
   <dialog id="import-confirm-dialog">
     <h3>Import backup?</h3>
-    <p>Styles will be replaced. Settings included in the backup will also be replaced.</p>
+    <p id="import-confirm-text">Styles will be replaced. Settings included in the backup will also be replaced.</p>
     <div class="dialog-actions">
       <button id="cancel-import" type="button">Cancel</button>
       <button id="confirm-import" class="danger" type="button">Import backup</button>
@@ -95,6 +106,8 @@
   <input type="file" id="file" accept=".json,application/json" hidden>
   <script src="store.js"></script>
   <script src="matching.js"></script>
+  <script src="compose.js"></script>
+  <script src="vendor/stylo-editor.js"></script>
   <script src="manager.js"></script>
 </body>
 </html>

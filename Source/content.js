@@ -1,46 +1,43 @@
 'use strict';
 
 (() => {
-  let styleNode = null;
-  let storedData = { enabled: true, styles: [], globalCss: '' };
+  // One <style> element per rule set, so a broken rule (unclosed brace or
+  // comment, misplaced @import) cannot spill into any other style.
+  let styleNodes = [];
+  let storedData = { enabled: true, styles: [], globalCss: '', globalEnabled: true };
+  const DEFAULTS = { enabled: true, styles: [], globalCss: '', globalEnabled: true };
+
+  // Unsaved CSS being typed in the manager: id (or 'global') -> css text, or null to hide the saved CSS.
+  const preview = new Map();
+  let reported = false;
 
   function load() {
     return browser.storage.local
-      .get({ enabled: true, styles: [], globalCss: '' })
+      .get(DEFAULTS)
       .then(data => {
         storedData = data;
         render(data, location.href);
+        if (!reported) {
+          // Tells the background page that the early (pre-paint) CSS can be
+          // removed: this script's own <style> elements are now in place.
+          reported = true;
+          browser.runtime.sendMessage({ type: 'content-applied' }).catch(() => {});
+        }
       })
       .catch(() => {});
   }
 
   function render(data, url) {
-    if (styleNode) {
-      styleNode.remove();
-      styleNode = null;
+    for (const node of styleNodes) node.remove();
+    styleNodes = [];
+    const parent = document.head || document.documentElement;
+    for (const chunk of StyloCompose.build(data, url, preview)) {
+      const node = document.createElement('style');
+      node.setAttribute('data-stylo', '');
+      node.textContent = StyloCompose.toText(chunk);
+      parent.appendChild(node);
+      styleNodes.push(node);
     }
-    if (!data || !data.enabled) return;
-
-    let css = typeof data.globalCss === 'string' ? data.globalCss : '';
-    const styles = Array.isArray(data.styles) ? data.styles : [];
-
-    for (const style of styles) {
-      if (!style || !style.enabled || !StyloMatch.matches(style, url)) continue;
-      let rules = typeof style.css === 'string' ? style.css : '';
-      const variables = Array.isArray(style.variables) ? style.variables : [];
-      for (const variable of variables) {
-        if (!variable || typeof variable.token !== 'string' || !variable.token) continue;
-        rules = rules.split(variable.token).join(String(variable.value ?? ''));
-      }
-      const label = String(style.name || '').replace(/\*\//g, '* /').replace(/[\r\n]/g, ' ');
-      css += `\n/* ${label} */\n${rules}`;
-    }
-
-    if (!css) return;
-    styleNode = document.createElement('style');
-    styleNode.id = 'stylo-live';
-    styleNode.textContent = css;
-    (document.head || document.documentElement).appendChild(styleNode);
   }
 
   browser.runtime.onMessage.addListener(message => {
@@ -50,6 +47,9 @@
       render(storedData, location.href);
     } else if (message.type === 'url-change') {
       render(storedData, message.url || location.href);
+    } else if (message.type === 'preview') {
+      if (message.clear) preview.delete(message.id); else preview.set(message.id, message.css);
+      render(storedData, location.href);
     }
   });
 

@@ -103,7 +103,100 @@ browser.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
 browser.tabs.onRemoved.addListener(tabId => {
   readyManagers.delete(tabId);
   pendingManagerRequests.delete(tabId);
+  earlyByTab.delete(tabId);
+  contentDone.delete(tabId);
+  if (previewOwners.has(tabId)) clearPreviews(tabId);
 });
+
+// ---- Live preview ---------------------------------------------------------
+// The manager sends the CSS being typed. It is shown, unsaved, on every open web
+// page the style would apply to, and removed again on save, discard or close.
+const previewOwners = new Map(); // manager tab id -> Set of preview ids it started
+const webTabs = () => browser.tabs.query({ url: ['http://*/*', 'https://*/*'] });
+
+async function onPreview(msg, sender) {
+  const owner = sender.tab && sender.tab.id;
+  const id = String(msg.id || '');
+  if (owner == null || !id) return;
+  if (!previewOwners.has(owner)) previewOwners.set(owner, new Set());
+  previewOwners.get(owner).add(id);
+  const draft = { matchType: msg.matchType, target: msg.target };
+  for (const tab of await webTabs()) {
+    let css = null; // null: the saved version of this style must not show on this page
+    if (msg.enabled !== false && (msg.scope === 'global' || StyloMatch.matches(draft, tab.url))) css = String(msg.css ?? '');
+    browser.tabs.sendMessage(tab.id, { type: 'preview', id, css }).catch(() => {});
+  }
+}
+
+async function endPreview(id, owner) {
+  id = String(id || '');
+  if (!id) return;
+  if (owner != null && previewOwners.has(owner)) previewOwners.get(owner).delete(id);
+  for (const tab of await webTabs()) {
+    browser.tabs.sendMessage(tab.id, { type: 'preview', id, clear: true }).catch(() => {});
+  }
+}
+
+async function clearPreviews(owner) {
+  const ids = previewOwners.get(owner);
+  previewOwners.delete(owner);
+  if (ids) for (const id of ids) await endPreview(id, owner);
+}
+
+// ---- Early injection ------------------------------------------------------
+// A content script has to read storage asynchronously, so a page can paint once
+// before its styles arrive. At navigation commit the background page (which
+// keeps the data in memory) inserts the same CSS with tabs.insertCSS. The
+// content script then reports that its own <style> elements are in place and
+// the early copy is removed again. Set to false to rely on the content script only.
+const EARLY_INJECTION = true;
+
+let dataCache = null;
+browser.storage.onChanged.addListener((changes, area) => { if (area === 'local') dataCache = null; });
+function currentData() {
+  if (!dataCache) dataCache = Store.get().catch(error => { dataCache = null; throw error; });
+  return dataCache;
+}
+
+const earlyByTab = new Map(); // tabId -> { codes, ready }
+const contentDone = new Set(); // tabs whose content script has applied its own styles
+
+async function removeEarly(tabId, entry) {
+  if (earlyByTab.get(tabId) !== entry) return;
+  earlyByTab.delete(tabId);
+  await Promise.all(entry.codes.map(code =>
+    browser.tabs.removeCSS(tabId, { code, frameId: 0 }).catch(() => {})));
+}
+
+function insertEarly(details) {
+  if (!EARLY_INJECTION || details.frameId !== 0 || details.tabId < 0 || !/^https?:/i.test(details.url || '')) return;
+  const tabId = details.tabId;
+  contentDone.delete(tabId);
+  const entry = { codes: [], ready: null };
+  earlyByTab.set(tabId, entry); // a new document: any older entry died with the old one
+  entry.ready = (async () => {
+    try {
+      const chunks = StyloCompose.build(await currentData(), details.url);
+      entry.codes = chunks.map(StyloCompose.toText);
+      await Promise.all(entry.codes.map(code =>
+        browser.tabs.insertCSS(tabId, { code, frameId: 0, runAt: 'document_start' }).catch(() => {})));
+    } catch {}
+    // The content script may have finished while we were still inserting.
+    if (contentDone.has(tabId)) await removeEarly(tabId, entry);
+  })();
+}
+
+async function onContentApplied(sender) {
+  if (!sender.tab || sender.frameId !== 0) return;
+  const tabId = sender.tab.id;
+  contentDone.add(tabId);
+  const entry = earlyByTab.get(tabId);
+  if (!entry) return;
+  await entry.ready;
+  await removeEarly(tabId, entry);
+}
+
+browser.webNavigation.onCommitted.addListener(insertEarly);
 
 // URL-prefix and regex rules must be re-evaluated after SPA history changes.
 function refreshAfterRouteChange(details) {
@@ -122,4 +215,8 @@ browser.runtime.onMessage.addListener((msg, sender) => {
   if (msg.type === 'manager-opened') return onManagerOpened(msg, sender);
   if (msg.type === 'manager-ready') return onManagerReady(sender);
   if (msg.type === 'apply') return applyToActiveTab();
+  if (msg.type === 'content-applied') return onContentApplied(sender);
+  if (msg.type === 'preview') return onPreview(msg, sender);
+  if (msg.type === 'preview-end') return endPreview(msg.id, sender.tab && sender.tab.id);
+  if (msg.type === 'preview-clear-all') return clearPreviews(sender.tab && sender.tab.id);
 });

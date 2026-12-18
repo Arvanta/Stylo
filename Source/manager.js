@@ -3,10 +3,14 @@
 const $ = id => document.getElementById(id);
 
 let data = { ...Store.DEFAULTS };
-let selectedDomain = '';
+let selectedId = ''; // the style shown in the editor (view 'cards')
 let view = 'global'; // 'cards' | 'global'
 let myTabId = null;
+let globalEd = null; // Global CSS editor
+const editors = new Map(); // style id -> its CSS editor
+let helpOpen = null; // the Variables help popup that is currently showing
 const drafts = Object.create(null); // style id -> unsaved fields, including variables
+const variableSignature = new Map(); // style id -> last variables the editor was checked with
 
 /* ---------- helpers ---------- */
 
@@ -42,7 +46,10 @@ const BACKUP_LIMITS = Object.freeze({
   variableValue: 5000
 });
 
-function normalizeBackup(backup) {
+// With a `skipped` array, a style whose target is no longer valid (for example
+// a legacy "*.example.com", which could never match) is left out and reported
+// instead of rejecting the whole backup. Without it (export), validation is strict.
+function normalizeBackup(backup, skipped = null) {
   if (!backup || typeof backup !== 'object' || Array.isArray(backup)) {
     throw new Error('The backup must be a JSON object.');
   }
@@ -87,7 +94,11 @@ function normalizeBackup(backup) {
 
     let target;
     try { target = StyloMatch.validateTarget(matchType, rawTarget); }
-    catch (error) { throw new Error(`Style ${index + 1}: ${error.message}`); }
+    catch (error) {
+      if (!skipped) throw new Error(`Style ${index + 1}: ${error.message}`);
+      skipped.push({ target: rawTarget.slice(0, 80), reason: error.message });
+      return null;
+    }
 
     const rawVariables = style.variables === undefined ? [] : style.variables;
     if (!Array.isArray(rawVariables) || rawVariables.length > BACKUP_LIMITS.variables) {
@@ -121,7 +132,7 @@ function normalizeBackup(backup) {
       css,
       variables
     };
-  });
+  }).filter(Boolean);
 
   const values = { styles };
   if (backup.globalCss !== undefined) {
@@ -133,6 +144,10 @@ function normalizeBackup(backup) {
   if (backup.enabled !== undefined) {
     if (typeof backup.enabled !== 'boolean') throw new Error('The backup has an invalid global enabled value.');
     values.enabled = backup.enabled;
+  }
+  if (backup.globalEnabled !== undefined) {
+    if (typeof backup.globalEnabled !== 'boolean') throw new Error('The backup has an invalid Global CSS enabled value.');
+    values.globalEnabled = backup.globalEnabled;
   }
   if (backup.theme !== undefined) {
     if (!['auto', 'dark', 'light'].includes(backup.theme)) throw new Error('The backup has an invalid theme.');
@@ -147,6 +162,7 @@ function backupInput(values) {
     styles: Array.isArray(values.styles) ? values.styles : [],
     globalCss: typeof values.globalCss === 'string' ? values.globalCss : '',
     enabled: typeof values.enabled === 'boolean' ? values.enabled : true,
+    globalEnabled: typeof values.globalEnabled === 'boolean' ? values.globalEnabled : true,
     theme: ['auto', 'dark', 'light'].includes(values.theme) ? values.theme : 'auto'
   };
 }
@@ -275,6 +291,11 @@ function askUnsaved(message) {
 
 /* ---------- unsaved-changes tracking ---------- */
 
+function clearDraft(id) {
+  delete drafts[id];
+  syncPreview(id);
+}
+
 function draftDiffers(id) {
   const d = drafts[id], s = styleById(id);
   if (!d || !s) return false;
@@ -287,19 +308,23 @@ function draftDiffers(id) {
 function dirtyIds() {
   return Object.keys(drafts).filter(id => {
     if (draftDiffers(id)) return true;
-    delete drafts[id];
+    clearDraft(id);
     return false;
   });
 }
 
-const globalDirty = () => $('global-css').value !== (data.globalCss || '');
+const globalDirty = () => !!globalEd && globalEd.get() !== (data.globalCss || '');
+const syncGlobalDirty = () => {
+  $('global-panel').classList.toggle('dirty', globalDirty());
+  syncPreview('global');
+};
 
 function readDraft(id) {
   const card = cardEl(id);
   if (!card) return;
   drafts[id] = {
     name: card.querySelector('[data-name]').value,
-    css: card.querySelector('[data-css]').value,
+    css: cssOf(id),
     target: card.querySelector('[data-target]').value,
     matchType: card.querySelector('[data-match]').value,
     variables: Array.from(card.querySelectorAll('.variable-row')).map(row => ({
@@ -307,9 +332,56 @@ function readDraft(id) {
       value: row.querySelector('[data-var-value]').value
     }))
   };
-  if (!draftDiffers(id)) delete drafts[id];
+  const signature = JSON.stringify(drafts[id].variables);
+  if (variableSignature.get(id) !== signature) { // a variable changed: re-run the CSS checks
+    variableSignature.set(id, signature);
+    editors.get(id)?.relint();
+  }
+  if (!draftDiffers(id)) clearDraft(id);
   card.classList.toggle('dirty', !!drafts[id]);
   card.querySelector('[data-error]').textContent = '';
+  document.querySelector(`.style-link[data-style-id="${CSS.escape(String(id))}"]`)?.classList.toggle('dirty', !!drafts[id]);
+  syncPreview(id);
+}
+
+// The editor holds the live text; fall back to the saved value if it is missing.
+function cssOf(id) {
+  const ed = editors.get(String(id));
+  if (ed) return ed.get();
+  const style = styleById(id);
+  return (drafts[id] && drafts[id].css) ?? (style ? fieldsOf(style).css : '');
+}
+
+/* ---------- live preview ---------- */
+
+// While a style (or Global CSS) has unsaved edits, its draft is shown on the
+// open web pages it applies to. The background page decides which tabs match.
+const previewTimers = new Map();
+
+function previewPayload(id) {
+  if (id === 'global') {
+    if (!globalDirty()) return null;
+    return { scope: 'global', id, enabled: data.globalEnabled !== false, css: globalEd.get() };
+  }
+  const draft = drafts[id];
+  const style = styleById(id);
+  if (!draft || !style) return null;
+  return {
+    scope: 'style', id, enabled: !!style.enabled,
+    matchType: draft.matchType, target: draft.target,
+    css: StyloCompose.applyVariables(draft.css, draft.variables)
+  };
+}
+
+function syncPreview(id) {
+  id = String(id);
+  clearTimeout(previewTimers.get(id));
+  previewTimers.set(id, setTimeout(() => {
+    previewTimers.delete(id);
+    const payload = previewPayload(id);
+    const message = payload ? { type: 'preview', ...payload } : { type: 'preview-end', id };
+    try { browser.runtime.sendMessage(message).catch(() => {}); } catch {}
+  }, 150));
 }
 
 function validate(f, original = null) {
@@ -383,13 +455,6 @@ async function saveDrafts(ids) {
   // create a storage write if the style is already valid and clean.
   if (!hasChanges) return true;
 
-  // Remember where the selected domain's style went if its target changed.
-  let movedTo = '';
-  for (const id of ids) {
-    const s = styleById(id);
-    if (s && s.target === selectedDomain && patch[id].target !== s.target) movedTo = patch[id].target;
-  }
-
   try {
     await commitStyles(styles => {
       const next = styles.map(s => (s && patch[String(s.id)] ? { ...s, ...patch[String(s.id)] } : s));
@@ -405,15 +470,14 @@ async function saveDrafts(ids) {
     if (box) box.textContent = error.message || 'Could not save this style.';
     return false;
   }
-  ids.forEach(id => delete drafts[id]);
-  if (movedTo && !data.styles.some(s => s && s.target === selectedDomain)) selectedDomain = movedTo;
-  drawDomains();
-  draw();
+  ids.forEach(id => clearDraft(id));
+  drawStyleList();
+  syncCards();
   return true;
 }
 
 async function saveGlobal() {
-  const value = $('global-css').value;
+  const value = globalEd.get();
   try {
     await Store.update('globalCss', current => {
       const previous = typeof current === 'string' ? current : '';
@@ -429,6 +493,8 @@ async function saveGlobal() {
     });
     data.globalCss = value;
     $('global-error').textContent = '';
+    syncGlobalDirty();
+    updateGlobalFlag();
     return true;
   } catch (error) {
     $('global-error').textContent = error.message || 'Could not save Global CSS.';
@@ -458,12 +524,123 @@ async function guardLeave() {
     return true;
   }
   if (answer === 'discard') {
-    ids.forEach(id => delete drafts[id]);
-    $('global-css').value = data.globalCss || '';
+    ids.forEach(id => clearDraft(id));
+    globalEd.set(data.globalCss || '');
+    syncGlobalDirty();
     if (view === 'cards') draw();
     return true;
   }
   return false;
+}
+
+/* ---------- CSS problems ---------- */
+
+// Counts for the saved text of a style (or Global CSS). Cached, because the
+// sidebar asks for every style each time it is redrawn.
+const problemCache = new Map();
+function countProblems(key, css, variables) {
+  const text = typeof css === 'string' ? css : '';
+  if (!text.trim()) return { errors: 0, warnings: 0 };
+  const cacheKey = key + '\n' + JSON.stringify(variables || []) + '\n' + text;
+  let result = problemCache.get(cacheKey);
+  if (!result) {
+    result = { errors: 0, warnings: 0 };
+    try {
+      for (const d of StyloEditor.check(text, variables)) result[d.severity === 'error' ? 'errors' : 'warnings']++;
+    } catch {}
+    if (problemCache.size > 300) problemCache.clear();
+    problemCache.set(cacheKey, result);
+  }
+  return result;
+}
+
+const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+const problemSummary = ({ errors, warnings }) =>
+  [errors ? plural(errors, 'error') : '', warnings ? plural(warnings, 'warning') : ''].filter(Boolean).join(', ');
+
+const FLAG_ICON = '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 2 20h20L12 3z"/><path d="M12 10v5M12 18h.01"/></svg>';
+
+// The list under the editor: what the browser will ignore, with a link to each line.
+function renderProblems(box, list, editor) {
+  box.textContent = '';
+  box.hidden = list.length === 0;
+  if (!list.length) return;
+  const counts = { errors: list.filter(d => d.severity === 'error').length };
+  counts.warnings = list.length - counts.errors;
+  box.classList.toggle('has-error', counts.errors > 0);
+  const head = document.createElement('p');
+  head.className = 'problems-head';
+  head.textContent = problemSummary(counts);
+  const items = document.createElement('ul');
+  for (const d of list.slice(0, 4)) {
+    const li = document.createElement('li');
+    const jump = document.createElement('button');
+    jump.type = 'button';
+    jump.className = 'problem-line';
+    jump.textContent = 'Line ' + d.line;
+    jump.onclick = () => editor()?.goTo(d.from);
+    const text = document.createElement('span');
+    text.textContent = d.message;
+    li.append(jump, text);
+    items.appendChild(li);
+  }
+  if (list.length > 4) {
+    const more = document.createElement('li');
+    more.className = 'problems-more';
+    more.textContent = `and ${list.length - 4} more (see the markers in the editor)`;
+    items.appendChild(more);
+  }
+  box.append(head, items);
+}
+
+function flash(note, message, warn) {
+  if (!note) return;
+  note.textContent = message;
+  note.classList.toggle('warn', !!warn);
+  clearTimeout(note._timer);
+  note._timer = setTimeout(() => { note.textContent = ''; note.classList.remove('warn'); }, warn ? 6000 : 2000);
+}
+
+const savedText = counts => (counts.errors || counts.warnings ? `Saved. ${problemSummary(counts)} found.` : 'Saved');
+
+async function saveStyleNow(id) {
+  readDraft(id);
+  const hadChanges = !!drafts[id];
+  if (!(await saveDrafts([id]))) return false;
+  const note = cardEl(id)?.querySelector('[data-saved]');
+  const style = styleById(id);
+  const counts = style && hadChanges ? countProblems(id, style.css, style.variables) : { errors: 0, warnings: 0 };
+  flash(note, hadChanges ? savedText(counts) : 'No changes', counts.errors || counts.warnings);
+  return true;
+}
+
+async function saveGlobalNow() {
+  const hadChanges = globalDirty();
+  if (!(await saveGlobal())) return false;
+  const counts = hadChanges ? countProblems('global', data.globalCss, []) : { errors: 0, warnings: 0 };
+  flash($('global-saved'), hadChanges ? savedText(counts) : 'No changes', counts.errors || counts.warnings);
+  return true;
+}
+
+function updateGlobalFlag() {
+  const counts = countProblems('global', data.globalCss, []);
+  const flag = $('global-flag');
+  flag.hidden = !(counts.errors || counts.warnings);
+  flag.classList.toggle('err', counts.errors > 0);
+  flag.title = problemSummary(counts);
+  flag.setAttribute('aria-label', problemSummary(counts) ? 'Global CSS has ' + problemSummary(counts) : '');
+}
+
+let saving = false;
+async function saveCurrent() {
+  if (saving) return;
+  saving = true;
+  try {
+    if (view === 'global') await saveGlobalNow();
+    else if (view === 'cards' && selectedId && styleById(selectedId)) await saveStyleNow(selectedId);
+  } finally {
+    saving = false;
+  }
 }
 
 /* ---------- views ---------- */
@@ -472,6 +649,7 @@ function setView(v) {
   view = v;
   $('cards').classList.toggle('hidden', v !== 'cards');
   $('global-panel').classList.toggle('hidden', v !== 'global');
+  if (v === 'global' && globalEd) globalEd.refresh();
   $('nav-global').classList.toggle('active', v === 'global');
   $('nav-global').setAttribute('aria-current', v === 'global' ? 'page' : 'false');
 }
@@ -481,152 +659,331 @@ function focusStyle(id) {
   const card = cardEl(id);
   if (!card) return;
   card.scrollIntoView({ behavior: 'smooth', block: 'center' });
-  card.querySelector('[data-css]')?.focus({ preventScroll: true });
+  editors.get(String(id))?.focus();
 }
 
-async function selectDomain(domain, focusId = '') {
-  let requested = String(domain ?? '').trim();
-  if (!requested) return;
-  const savedTarget = data.styles.some(s => s && typeof s.target === 'string' && s.target === requested);
-  if (!savedTarget) {
-    try { requested = StyloMatch.validateTarget('domain', requested); }
-    catch (error) { await askNotice('Invalid domain', error.message); return; }
-  }
-  if (view === 'cards' && requested === selectedDomain) {
-    focusStyle(focusId);
+async function selectStyle(id, { programmatic = false } = {}) {
+  id = String(id ?? '');
+  if (!id || !styleById(id)) return;
+  if (view === 'cards' && selectedId === id) {
+    if (programmatic) focusStyle(id);
     return;
   }
   if (!(await guardLeave())) return;
-  selectedDomain = requested;
-  $('search').value = '';
+  selectedId = id;
+  if (programmatic) $('search').value = ''; // make sure the selected row is visible
   setView('cards');
-  drawDomains();
+  drawStyleList();
   draw();
-  focusStyle(focusId);
+  document.querySelector('.style-link.active')?.scrollIntoView({ block: 'nearest' });
+  if (programmatic) focusStyle(id);
 }
 
+// Used by the popup and by links: open one style, or the first style of a site.
 async function selectStyleById(id, fallbackTarget = '') {
-  const style = styleById(id);
-  const target = typeof style?.target === 'string' ? style.target : fallbackTarget;
-  if (target) await selectDomain(target, id);
+  if (styleById(id)) return selectStyle(id, { programmatic: true });
+  const first = fallbackTarget && data.styles.find(s => s && s.target === fallbackTarget);
+  if (first) return selectStyle(first.id, { programmatic: true });
+}
+
+async function selectFirstForSite(site) {
+  const wanted = String(site ?? '').trim();
+  if (!wanted) return;
+  let normalized = wanted;
+  try { normalized = StyloMatch.validateTarget('domain', wanted); } catch {}
+  const first = data.styles.find(s => s && (s.target === wanted || s.target === normalized));
+  if (first) return selectStyle(first.id, { programmatic: true });
+  await askNotice('No style found', `There is no style for “${wanted}” yet.`);
 }
 
 async function showGlobal() {
   if (view === 'global') return;
   if (!(await guardLeave())) return;
   setView('global');
-  drawDomains();
+  drawStyleList();
+}
+
+function showGlobalEnabled(on) {
+  $('global-toggle').checked = on;
+  $('global-panel').classList.toggle('off', !on);
 }
 
 function clearSearch() {
   $('search').value = '';
-  drawDomains();
+  drawStyleList();
 }
 
-/* Create a style for `target` (or select the existing one) and show it. */
-async function addStyleFor(target) {
+/* Create a style for `target` and show it. Requests from the popup or a link
+   (allowDuplicate false) select the site's existing style instead of adding another. */
+async function addStyleFor(target, { allowDuplicate = false } = {}) {
   try { target = StyloMatch.validateTarget('domain', target); }
   catch (error) { await askNotice('Invalid domain', error.message); return null; }
-  let created = false;
+  let createdId = '';
+  let existingId = '';
   try {
     data.styles = await Store.update('styles', cur => {
-      if (cur.some(s => s && s.target === target)) return cur;
-      const next = [{ id: newStyleId(cur), name: 'New style', enabled: true, matchType: 'domain', target, css: '/* Start writing CSS */\n', variables: [] }, ...cur];
+      const existing = cur.find(s => s && s.target === target);
+      if (existing && !allowDuplicate) { existingId = String(existing.id); return cur; }
+      // Name the style after the site; add a number when that name is taken.
+      const names = new Set(cur.filter(Boolean).map(s => String(s.name || '')));
+      let name = target;
+      for (let n = 2; names.has(name); n++) name = `${target} ${n}`;
+      const style = { id: newStyleId(cur), name, enabled: true, matchType: 'domain', target, css: '/* Start writing CSS */\n', variables: [] };
+      const next = [style, ...cur];
       const sizeError = backupSizeError(
         next, data.globalCss || '', data.enabled, data.theme,
         cur, data.globalCss || '', data.enabled, data.theme
       );
       if (sizeError) throw new Error(sizeError);
-      created = true;
+      createdId = String(style.id);
       return next;
     });
   } catch (error) {
     await askNotice('Could not add style', error.message || 'The backup size limit would be exceeded.');
     return null;
   }
-  selectedDomain = target;
+  selectedId = createdId || existingId;
   $('search').value = '';
   setView('cards');
-  drawDomains();
+  drawStyleList();
   draw();
-  if (created) {
-    const ta = document.querySelector('[data-css]');
-    if (ta) { ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); }
+  document.querySelector('.style-link.active')?.scrollIntoView({ block: 'nearest' });
+  if (createdId) {
+    editors.get(createdId)?.focusEnd();
   }
-  return created;
+  return { id: selectedId, created: !!createdId };
 }
 
 /* ---------- rendering ---------- */
 
-function drawDomains() {
-  const q = ($('search').value || '').toLowerCase();
-  const domains = [...new Set(data.styles
-    .map(s => s && typeof s.target === 'string' ? s.target : '')
-    .filter(Boolean))]
-    .filter(d => d.toLowerCase().includes(q));
-  $('domain-list').innerHTML = domains
-    .map(d => {
-      const active = view === 'cards' && selectedDomain === d;
-      return `<div role="listitem"><button class="domain-link ${active ? 'active' : ''}" type="button" aria-pressed="${active}" data-domain="${esc(d)}">${esc(d)}</button></div>`;
-    })
-    .join('');
+// Rows are sorted by name, ignoring case and accents, with numbers in natural
+// order ("Site 2" before "Site 10"). Only the list is sorted; storage keeps its own order.
+const nameCollator = new Intl.Collator(undefined, { sensitivity: 'base', numeric: true });
+
+function compareStyles(a, b) {
+  const fa = fieldsOf(a);
+  const fb = fieldsOf(b);
+  return nameCollator.compare(fa.name || fa.target, fb.name || fb.target)
+    || nameCollator.compare(fa.target, fb.target)
+    || String(a.id).localeCompare(String(b.id));
+}
+
+// One row per style: name first, site (target) underneath. The search box
+// matches either of them.
+function drawStyleList() {
+  const q = ($('search').value || '').trim().toLowerCase();
+  const rows = data.styles.filter(style => {
+    if (!style || typeof style !== 'object') return false;
+    if (!q) return true;
+    const f = fieldsOf(style);
+    return f.name.toLowerCase().includes(q) || f.target.toLowerCase().includes(q);
+  }).sort(compareStyles);
   $('clear-search').disabled = !q;
+  updateGlobalFlag();
+  if (!rows.length) {
+    $('domain-list').innerHTML = `<div role="listitem"><p class="list-empty">${q ? 'No styles match your search.' : 'No styles yet. Press + to add one.'}</p></div>`;
+    return;
+  }
+  $('domain-list').innerHTML = rows.map(style => {
+    const id = String(style.id);
+    const f = fieldsOf(style);
+    const active = view === 'cards' && selectedId === id;
+    const classes = ['style-link', active ? 'active' : '', style.enabled ? '' : 'off', drafts[id] ? 'dirty' : ''].filter(Boolean).join(' ');
+    const state = style.enabled ? 'on' : 'off';
+    const counts = countProblems(id, style.css, style.variables);
+    const summary = problemSummary(counts);
+    const flag = summary ? `<span class="style-flag${counts.errors ? ' err' : ''}" title="${esc(summary)}">${FLAG_ICON}</span>` : '';
+    return `<div role="listitem"><button class="${classes}" type="button" aria-pressed="${active}" data-style-id="${esc(id)}"><span class="dot" aria-hidden="true"></span><span class="style-text"><span class="style-name">${esc(f.name || f.target || 'Untitled style')}</span><span class="style-target">${esc(f.target)}</span></span>${flag}<span class="sr-only"> (${state}${summary ? ', ' + esc(summary) : ''})</span></button></div>`;
+  }).join('');
+}
+
+const TYPE_LABELS = { domain: 'Domain', prefix: 'URL prefix', regex: 'Regex' };
+
+const visibleStyles = () => {
+  const style = selectedId ? styleById(selectedId) : null;
+  return style && typeof style === 'object' ? [style] : [];
+};
+
+function renderVariables(card, variables) {
+  const box = card.querySelector('[data-variables]');
+  box.textContent = '';
+  if (!variables.length) {
+    const empty = document.createElement('p');
+    empty.className = 'variables-empty';
+    empty.textContent = 'No variables yet. Hover the ? above for an example.';
+    box.appendChild(empty);
+  }
+  variables.forEach((variable, index) => {
+    const row = document.createElement('div');
+    row.className = 'variable-row';
+    row.innerHTML = `<label>Token<input data-var-token type="text" aria-label="Variable token ${index + 1}"></label><label>Replacement value<input data-var-value type="text" aria-label="Variable replacement ${index + 1}"></label><button data-remove-variable="${index}" type="button" aria-label="Remove variable ${index + 1}">Remove</button>`;
+    row.querySelector('[data-var-token]').value = variable.token;
+    row.querySelector('[data-var-value]').value = variable.value;
+    box.appendChild(row);
+  });
+}
+
+// Title, type, target, and the enable switch always follow the saved data.
+function updateCardHeader(card, s) {
+  const f = fieldsOf(s);
+  const label = f.name || f.target;
+  card.querySelector('h3').textContent = label || 'Untitled style';
+  card.querySelector('.pill').textContent = TYPE_LABELS[f.matchType];
+  card.querySelector('.meta').textContent = f.target;
+  card.querySelector('[data-del]').setAttribute('aria-label', `Delete style ${label}`);
+  const toggle = card.querySelector('[data-toggle]');
+  toggle.setAttribute('aria-label', `Enable style ${label}`);
+  if (toggle.checked !== !!s.enabled) toggle.checked = !!s.enabled;
+}
+
+// Fill values through DOM properties so imported/user text is never parsed as
+// HTML. Drafts survive re-rendering and external storage updates.
+function fillCard(card, s) {
+  const id = String(s.id);
+  const f = drafts[id] || fieldsOf(s);
+  updateCardHeader(card, s);
+  let editor = editors.get(id);
+  if (!editor) {
+    editor = StyloEditor.create({
+      parent: card.querySelector('.css-editor'),
+      doc: f.css,
+      label: 'Style CSS',
+      onChange: () => readDraft(id),
+      getVariables: () => (drafts[id] || fieldsOf(styleById(id) || {})).variables,
+      onDiagnostics: list => { const box = cardEl(id)?.querySelector('[data-problems]'); if (box) renderProblems(box, list, () => editors.get(id)); }
+    });
+    editors.set(id, editor);
+  } else {
+    editor.set(f.css);
+  }
+  card.querySelector('[data-name]').value = f.name;
+  card.querySelector('[data-target]').value = f.target;
+  card.querySelector('[data-match]').value = f.matchType;
+  renderVariables(card, f.variables);
+  card.classList.toggle('dirty', !!drafts[id]);
 }
 
 function draw() {
-  const list = data.styles.filter(s => s && typeof s === 'object' && (!selectedDomain || s.target === selectedDomain));
+  const list = visibleStyles();
+  helpOpen = null;
+  for (const editor of editors.values()) editor.destroy();
+  editors.clear();
+  variableSignature.clear();
   $('cards').innerHTML = list.map(s => {
     const id = String(s.id);
     const name = typeof s.name === 'string' ? s.name : '';
     const target = typeof s.target === 'string' ? s.target : '';
     const matchType = ['domain', 'prefix', 'regex'].includes(s.matchType) ? s.matchType : 'domain';
+    const typeLabel = TYPE_LABELS[matchType];
     return `<article class="card" data-id="${esc(id)}">
-<div class="card-top"><div><h3>${esc(name || target || 'Untitled style')}</h3><span class="pill">${esc(matchType.toUpperCase())}</span><span class="dirty-badge">Unsaved changes</span></div>
-<div class="actions"><button data-del="${esc(id)}" type="button" title="Delete style" aria-label="Delete style ${esc(name || target)}">🗑️</button><label class="toggle"><input data-toggle="${esc(id)}" type="checkbox" aria-label="Enable style ${esc(name || target)}" ${s.enabled ? 'checked' : ''}><span aria-hidden="true"></span></label></div></div>
-<div class="meta">⌁ ${esc(target)}</div>
+<div class="card-top"><div class="card-title"><div class="title-row"><h3>${esc(name || target || 'Untitled style')}</h3><span class="pill">${typeLabel}</span><span class="dirty-badge">Unsaved changes</span><span class="saved-note" data-saved aria-live="polite"></span></div>
+<div class="meta">${esc(target)}</div></div>
+<div class="actions"><button data-del="${esc(id)}" type="button" title="Delete style" aria-label="Delete style ${esc(name || target)}"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18"/><path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/></svg></button><label class="toggle"><input data-toggle="${esc(id)}" type="checkbox" aria-label="Enable style ${esc(name || target)}" ${s.enabled ? 'checked' : ''}><span aria-hidden="true"></span></label></div></div>
 <div class="editor">
   <div class="fields">
     <label>Name<input data-name type="text" aria-label="Style name"></label>
-    <label>Match<select data-match aria-label="Match type"><option value="domain">Domain</option><option value="prefix">URL Prefix</option><option value="regex">Regex</option></select></label>
+    <label>Match<select data-match aria-label="Match type"><option value="domain">Domain</option><option value="prefix">URL prefix</option><option value="regex">Regex</option></select></label>
     <label>Target<input data-target type="text" aria-label="Match target"></label>
-    <div class="save-area"><button class="save" data-save="${esc(id)}" type="button">Save changes</button><div class="error" data-error aria-live="polite"></div></div>
+    <div class="save-area"><button class="save" data-save="${esc(id)}" type="button">Save changes</button></div>
   </div>
-  <div class="css-editor"><textarea data-css aria-label="Style CSS"></textarea></div>
+  <div class="error" data-error aria-live="polite"></div>
+  <div class="css-editor"></div>
+  <div class="problems" data-problems hidden></div>
   <section class="variables-editor" aria-label="CSS variables">
-    <div class="variables-heading"><span>Variables</span><button class="add-variable" data-add-variable type="button">Add variable</button></div>
+    <div class="variables-heading"><span class="variables-title">Variables
+        <span class="help-wrap"><button class="help-btn" type="button" aria-label="How variables work" aria-describedby="var-help-${esc(id)}">?</button><span class="help-pop" role="tooltip" id="var-help-${esc(id)}"><b>Reusable values for this style</b>Add a token and a value, then use the token in your CSS. Stylo swaps it for the value before applying the style (exact, case-sensitive text match).<span class="help-example">Token: <code>{{accent}}</code> &nbsp; Value: <code>#ff6600</code><br><code>a { color: {{accent}}; }</code><br>becomes <code>a { color: #ff6600; }</code></span></span></span></span><button class="add-variable" data-add-variable type="button">Add variable</button></div>
     <div data-variables></div>
   </section>
 </div></article>`;
   }).join('');
-
-  // Fill values through DOM properties so imported/user text is never parsed
-  // as HTML. Drafts survive re-rendering and external storage updates.
   for (const s of list) {
     const card = cardEl(s.id);
-    if (!card) continue;
-    const f = drafts[s.id] || fieldsOf(s);
-    card.querySelector('[data-css]').value = f.css;
-    card.querySelector('[data-name]').value = f.name;
-    card.querySelector('[data-target]').value = f.target;
-    card.querySelector('[data-match]').value = f.matchType;
-    const variablesBox = card.querySelector('[data-variables]');
-    if (!f.variables.length) {
-      const empty = document.createElement('p');
-      empty.className = 'variables-empty';
-      empty.textContent = 'No variables. Add a token and replacement value to use custom substitutions.';
-      variablesBox.appendChild(empty);
-    }
-    f.variables.forEach((variable, index) => {
-      const row = document.createElement('div');
-      row.className = 'variable-row';
-      row.innerHTML = `<label>Token<input data-var-token type="text" aria-label="Variable token ${index + 1}"></label><label>Replacement value<input data-var-value type="text" aria-label="Variable replacement ${index + 1}"></label><button data-remove-variable="${index}" type="button" aria-label="Remove variable ${index + 1}">Remove</button>`;
-      row.querySelector('[data-var-token]').value = variable.token;
-      row.querySelector('[data-var-value]').value = variable.value;
-      variablesBox.appendChild(row);
-    });
-    card.classList.toggle('dirty', !!drafts[s.id]);
+    if (card) fillCard(card, s);
   }
 }
+
+// Bring the visible cards up to date without rebuilding them. A change made
+// somewhere else (the popup, another window, a toggle) must not steal focus,
+// scroll position or undo history from the style being edited.
+function syncCards() {
+  const list = visibleStyles();
+  const want = list.map(s => String(s.id));
+  const have = Array.from($('cards').children).map(card => card.dataset.id);
+  if (want.length !== have.length || want.some((id, i) => id !== have[i])) {
+    draw(); // a different style is selected, or the selected one is gone
+    return;
+  }
+  for (const s of list) {
+    const id = String(s.id);
+    const card = cardEl(id);
+    if (!card) continue;
+    updateCardHeader(card, s);
+    card.classList.toggle('dirty', !!drafts[id]);
+    if (drafts[id]) continue; // keep the user's unsaved text
+    const f = fieldsOf(s);
+    editors.get(id)?.set(f.css);
+    for (const [selector, value] of [['[data-name]', f.name], ['[data-target]', f.target], ['[data-match]', f.matchType]]) {
+      const el = card.querySelector(selector);
+      if (el.value !== value) el.value = value;
+    }
+    const shown = Array.from(card.querySelectorAll('.variable-row')).map(row => ({
+      token: row.querySelector('[data-var-token]').value,
+      value: row.querySelector('[data-var-value]').value
+    }));
+    if (JSON.stringify(shown) !== JSON.stringify(f.variables)) renderVariables(card, f.variables);
+  }
+}
+
+/* ---------- Variables help popup ---------- */
+
+// The popup is position:fixed, so it can never be clipped by the card. It opens
+// below the "?" button when it fits, otherwise above, and is kept on screen.
+function placeHelp(wrap) {
+  const btn = wrap.querySelector('.help-btn');
+  const pop = wrap.querySelector('.help-pop');
+  const margin = 8;
+  const gap = 8;
+  const vw = document.documentElement.clientWidth;
+  const vh = document.documentElement.clientHeight;
+  const rect = btn.getBoundingClientRect();
+  const width = Math.min(310, vw - margin * 2);
+
+  pop.style.maxHeight = '';
+  pop.style.width = width + 'px';
+  const height = pop.offsetHeight;
+  const roomBelow = vh - rect.bottom - gap - margin;
+  const roomAbove = rect.top - gap - margin;
+
+  let top;
+  if (height <= roomBelow) {
+    top = rect.bottom + gap;
+  } else if (height <= roomAbove) {
+    top = rect.top - gap - height;
+  } else if (roomBelow >= roomAbove) {
+    pop.style.maxHeight = Math.max(roomBelow, 80) + 'px';
+    top = rect.bottom + gap;
+  } else {
+    pop.style.maxHeight = Math.max(roomAbove, 80) + 'px';
+    top = rect.top - gap - pop.offsetHeight;
+  }
+  pop.style.top = Math.max(margin, top) + 'px';
+  pop.style.left = Math.min(Math.max(rect.left - 8, margin), vw - width - margin) + 'px';
+}
+
+let helpTimer = 0;
+function openHelp(wrap) {
+  clearTimeout(helpTimer);
+  if (helpOpen && helpOpen !== wrap) helpOpen.classList.remove('open');
+  helpOpen = wrap;
+  wrap.classList.add('open');
+  placeHelp(wrap);
+}
+function closeHelp() {
+  clearTimeout(helpTimer);
+  if (helpOpen) helpOpen.classList.remove('open');
+  helpOpen = null;
+}
+const closeHelpSoon = () => { clearTimeout(helpTimer); helpTimer = setTimeout(closeHelp, 120); };
 
 /* ---------- init ---------- */
 
@@ -643,10 +1000,18 @@ async function init() {
   data = { ...Store.DEFAULTS, ...(await Store.get()) };
   applyTheme(data.theme);
   $('theme').value = data.theme;
-  $('global-css').value = data.globalCss || '';
+  globalEd = StyloEditor.create({
+    parent: $('global-editor'),
+    doc: data.globalCss || '',
+    label: 'Global CSS rules',
+    placeholderText: 'body { … }',
+    onChange: () => { $('global-error').textContent = ''; syncGlobalDirty(); },
+    onDiagnostics: list => renderProblems($('global-problems'), list, () => globalEd)
+  });
   $('global-error').textContent = '';
+  showGlobalEnabled(data.globalEnabled !== false);
   setView('global');
-  drawDomains();
+  drawStyleList();
 
   // dialogs
   // The typed value travels in returnValue, so it is read at the moment the dialog closes.
@@ -678,35 +1043,71 @@ async function init() {
   // Sidebar
   $('nav-global').onclick = showGlobal;
   $('clear-search').onclick = clearSearch;
-  $('search').oninput = drawDomains; // filters the domain list only; never re-renders the editors
+  $('search').oninput = drawStyleList; // filters the list only; never re-renders the editor
   $('domain-list').onclick = e => {
-    const a = e.target.closest('[data-domain]');
-    if (a) selectDomain(a.dataset.domain);
+    const a = e.target.closest('[data-style-id]');
+    if (a) selectStyle(a.dataset.styleId);
   };
 
   $('new').onclick = async () => {
     if (!(await guardLeave())) return;
     const target = await askInput('New style', 'Enter a domain for this style:', 'example.com');
     if (!target) return;
-    const created = await addStyleFor(target);
-    if (created === false) await askNotice('Duplicate domain', 'A style for this domain already exists. It has been selected for you.');
+    await addStyleFor(target, { allowDuplicate: true });
   };
 
-  $('global-css').addEventListener('input', () => { $('global-error').textContent = ''; });
-  $('save-global').onclick = async () => {
-    if (await saveGlobal()) alert('Global CSS saved');
+  $('global-toggle').onchange = async () => {
+    const on = $('global-toggle').checked;
+    data.globalEnabled = on;
+    showGlobalEnabled(on);
+    await Store.update('globalEnabled', () => on);
   };
+  $('save-global').onclick = () => { if (!saving) { saving = true; saveGlobalNow().finally(() => { saving = false; }); } };
+
+  // Ctrl+S (Cmd+S on a Mac) saves what is open instead of the browser's "Save page".
+  // e.code keeps it working on non-Latin keyboard layouts such as Persian.
+  document.addEventListener('keydown', e => {
+    if (e.isComposing || !(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
+    if (e.code !== 'KeyS' && String(e.key).toLowerCase() !== 's') return;
+    e.preventDefault();
+    if (document.querySelector('dialog[open]')) return;
+    saveCurrent();
+  });
 
   // cards (event delegation, so drafts survive re-rendering)
   const cards = $('cards');
   const idOf = el => el.closest('.card')?.dataset.id;
-  cards.addEventListener('input', e => { const id = idOf(e.target); if (id != null && !e.target.matches('[data-toggle]')) readDraft(id); });
+  const helpWrapOf = e => e.target.closest?.('.help-wrap');
+  cards.addEventListener('pointerover', e => { const w = helpWrapOf(e); if (w) openHelp(w); });
+  cards.addEventListener('pointerout', e => { const w = helpWrapOf(e); if (w && !w.contains(e.relatedTarget)) closeHelpSoon(); });
+  cards.addEventListener('focusin', e => { const w = helpWrapOf(e); if (w) openHelp(w); });
+  cards.addEventListener('focusout', e => { const w = helpWrapOf(e); if (w && !w.contains(e.relatedTarget)) closeHelpSoon(); });
+  document.addEventListener('keydown', e => { if (e.key === 'Escape' && helpOpen) closeHelp(); });
+  const repositionHelp = () => { if (helpOpen && helpOpen.isConnected) placeHelp(helpOpen); };
+  window.addEventListener('resize', repositionHelp);
+  window.addEventListener('scroll', repositionHelp, true);
+
+  // Closing or reloading this tab would silently drop unsaved edits.
+  // Take any unsaved preview off the web pages when this tab goes away.
+  window.addEventListener('pagehide', () => {
+    try { browser.runtime.sendMessage({ type: 'preview-clear-all' }).catch(() => {}); } catch {}
+  });
+
+  window.addEventListener('beforeunload', e => {
+    if (dirtyIds().length || globalDirty()) {
+      e.preventDefault();
+      e.returnValue = '';
+    }
+  });
+
+  cards.addEventListener('input', e => { if (e.target.closest?.('.cm-editor')) return; const id = idOf(e.target); if (id != null && !e.target.matches('[data-toggle]')) readDraft(id); });
   cards.addEventListener('change', async e => {
     const id = idOf(e.target);
     if (id == null) return;
     if (e.target.matches('[data-toggle]')) {
       const on = e.target.checked;
       await commitStyles(styles => styles.map(s => (s && String(s.id) === id ? { ...s, enabled: on } : s)));
+      drawStyleList();
     } else {
       readDraft(id);
     }
@@ -721,7 +1122,9 @@ async function init() {
       const draft = drafts[id] || fieldsOf(style);
       draft.variables.push({ token: '', value: '' });
       drafts[id] = draft;
-      draw();
+      editors.get(id)?.relint();
+      renderVariables(cardEl(id), draft.variables);
+      cardEl(id).classList.toggle('dirty', true);
       cardEl(id)?.querySelector('.variable-row:last-child [data-var-token]')?.focus();
       return;
     }
@@ -735,29 +1138,29 @@ async function init() {
       const index = Number(removeVariable.dataset.removeVariable);
       if (Number.isInteger(index)) draft.variables.splice(index, 1);
       drafts[id] = draft;
-      if (!draftDiffers(id)) delete drafts[id];
-      draw();
+      editors.get(id)?.relint();
+      if (!draftDiffers(id)) clearDraft(id);
+      renderVariables(cardEl(id), draft.variables);
+      cardEl(id).classList.toggle('dirty', !!drafts[id]);
       cardEl(id)?.querySelector('[data-add-variable]')?.focus();
       return;
     }
     const save = e.target.closest('[data-save]');
     if (save) {
       const id = save.dataset.save;
-      readDraft(id);
-      await saveDrafts([id]);
+      if (!saving) { saving = true; try { await saveStyleNow(id); } finally { saving = false; } }
       return;
     }
     const del = e.target.closest('[data-del]');
     if (del && (await askConfirm())) {
       const id = del.dataset.del;
-      delete drafts[id];
+      clearDraft(id);
       await commitStyles(styles => styles.filter(s => !s || String(s.id) !== id));
-      if (selectedDomain && !data.styles.some(s => s && s.target === selectedDomain)) {
-        selectedDomain = '';
+      if (selectedId === id) {
+        selectedId = '';
         setView('global');
       }
-      drawDomains();
-      if (view === 'cards') draw();
+      drawStyleList();
     }
   });
 
@@ -782,23 +1185,32 @@ async function init() {
     try {
       if (file.size > BACKUP_LIMITS.fileBytes) throw new Error('The backup is too large.');
       const parsed = JSON.parse(await file.text());
-      const replacement = normalizeBackup(parsed);
+      const skipped = [];
+      const replacement = normalizeBackup(parsed, skipped);
       // Any accepted import must also fit Stylo's standard export format.
       backupExportContent(replacement);
+      let note = 'Styles will be replaced. Settings included in the backup will also be replaced.';
+      if (skipped.length) {
+        const shown = skipped.slice(0, 5).map(x => `“${x.target}”`).join(', ');
+        note += ` ${skipped.length} ${skipped.length === 1 ? 'style has' : 'styles have'} an invalid target and will be skipped: ${shown}${skipped.length > 5 ? ', …' : ''}.`;
+      }
+      $('import-confirm-text').textContent = note;
       if ((await openDialog($('import-confirm-dialog'))) !== 'yes') return;
 
       // Validate everything before this single, serialized storage operation.
       // Never write a partially imported set of keys.
       await Store.setMany(replacement);
       data = { ...data, ...replacement };
-      $('global-css').value = data.globalCss || '';
+      globalEd.set(data.globalCss || '');
       $('global-error').textContent = '';
+      syncGlobalDirty();
+      showGlobalEnabled(data.globalEnabled !== false);
       $('theme').value = data.theme || 'auto';
       applyTheme(data.theme || 'auto');
-      Object.keys(drafts).forEach(k => delete drafts[k]);
-      selectedDomain = '';
+      Object.keys(drafts).forEach(clearDraft);
+      selectedId = '';
       setView('global');
-      drawDomains();
+      drawStyleList();
     } catch (error) {
       alert('Could not import this backup: ' + (error.message || 'Invalid JSON.'));
     } finally {
@@ -814,20 +1226,29 @@ async function init() {
       $('theme').value = data.theme;
       applyTheme(data.theme);
     }
+    if (ch.globalEnabled) {
+      data.globalEnabled = ch.globalEnabled.newValue !== false;
+      showGlobalEnabled(data.globalEnabled);
+    }
     if (ch.globalCss) {
       const keep = globalDirty();
       data.globalCss = ch.globalCss.newValue || '';
       if (!keep) {
-        $('global-css').value = data.globalCss;
+        globalEd.set(data.globalCss);
         $('global-error').textContent = '';
       }
+      syncGlobalDirty();
     }
     if (ch.styles) {
       const next = Array.isArray(ch.styles.newValue) ? ch.styles.newValue : [];
       if (JSON.stringify(next) !== JSON.stringify(data.styles)) {
         data.styles = next;
-        drawDomains();
-        if (view === 'cards') draw();
+        if (view === 'cards' && selectedId && !styleById(selectedId)) {
+          selectedId = ''; // the open style was deleted elsewhere
+          setView('global');
+        }
+        drawStyleList();
+        if (view === 'cards') syncCards();
       }
     }
   });
@@ -849,9 +1270,11 @@ async function init() {
     queue = queue.then(() => selectStyleById(hash.get('styleId'), hash.get('domain') || '')).catch(() => {});
     await queue;
   } else if (hash.get('domain')) {
-    queue = queue.then(() => selectDomain(hash.get('domain'))).catch(() => {});
+    queue = queue.then(() => selectFirstForSite(hash.get('domain'))).catch(() => {});
     await queue;
   }
+  // The request is done; drop it from the address so a reload cannot repeat it.
+  if (location.hash) history.replaceState(null, '', location.pathname + location.search);
 }
 
 async function handleRequest(msg) {
@@ -859,7 +1282,7 @@ async function handleRequest(msg) {
   if (!(await guardLeave())) return; // user chose Cancel: keep editing the current style
   if (msg.add) await addStyleFor(msg.add);
   else if (msg.styleId) await selectStyleById(msg.styleId, msg.domain || '');
-  else if (msg.domain) await selectDomain(msg.domain);
+  else if (msg.domain) await selectFirstForSite(msg.domain);
   else if (msg.view === 'global') await showGlobal();
 }
 
