@@ -5,6 +5,8 @@
 
 **Stylo** is a lightweight Firefox extension for writing, managing, and applying custom CSS to websites.
 
+You can now install Stylo directly from the [Mozilla Add-ons Store](https://addons.mozilla.org/en-US/firefox/addon/stylo/)
+
 ## Features
 
 - Create styles for a domain, a full URL prefix, or a regular expression.
@@ -25,11 +27,19 @@
 
 ## Installation
 
+### From Mozilla Add-ons
+
+Install Stylo from the [Mozilla Add-ons Store](https://addons.mozilla.org/en-US/firefox/addon/stylo/) and click **Add to Firefox**.
+
+### From source (for development)
+
 1. Download or clone this source repository.
 2. Open Firefox and navigate to `about:debugging`.
 3. Select **This Firefox**.
 4. Click **Load Temporary Add-on**.
-5. Select the `manifest.json` file from the project folder.
+5. Select the `manifest.json` file from the `custom-css-firefox` folder.
+
+A temporary add-on is removed when Firefox restarts. To rebuild the code editor bundle, see `BUILDING.md`.
 
 ## Usage
 
